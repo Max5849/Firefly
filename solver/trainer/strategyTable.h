@@ -26,16 +26,16 @@ inline constexpr int VISITS_SHIFT = 8;
 inline constexpr uint64_t LEGAL_MASK = 0x1F;
 inline constexpr uint64_t SEEDED_BIT = 0x80;
 
-// A variance code is log-spaced from 1/16 to 90000 pots squared: code 0 is the floor,
-// code 65535 the max, so there are 65535 / log2(90000 * 16) = 3203.45 codes per octave.
+// A variance code is log-spaced from 0.025 to 90000 pots squared: code 0 is the floor,
+// code 65535 the max, so there are 65535 / log2(90000 / 0.025) = 3009.01 codes per octave.
 // The scale is fixed rather than tied to VARIANCE_MIN, so a file reads the same whatever
 // VARIANCE_MIN the run reading it has; the step applies VARIANCE_MIN when it reads a
 // variance. A variance below the floor is stored as the floor, and one above the max as
 // the max. Strategy files carry the codes, so these must match between a run, the base
 // it reads and the server (server/strategyStore.h).
-inline constexpr double VARIANCE_CODE_FLOOR = 1.0 / 16.0;
+inline constexpr double VARIANCE_CODE_FLOOR = 0.025;
 inline constexpr double VARIANCE_CODE_MAX = 90000.0;
-inline constexpr double VARIANCE_CODES_PER_OCTAVE = 3203.4490972497106;
+inline constexpr double VARIANCE_CODES_PER_OCTAVE = 3009.0131996701234;
 static_assert(VARIANCE_MIN >= VARIANCE_CODE_FLOOR,
     "VARIANCE_MIN is below the smallest variance a code can record");
 

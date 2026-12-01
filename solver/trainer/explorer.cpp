@@ -58,6 +58,25 @@ static inline double cooldown(double progress) {
     return 0.5 * (1.0 + std::cos(std::numbers::pi * cooled));
 }
 
+// The training clock the visit weights run on: the integral of cooldown() over progress. It
+// keeps pace with progress until COOLDOWN_START and slows with the learning rate after, so it
+// ends at COOLDOWN_START + (1 - COOLDOWN_START) / 2.
+static inline double trainingClock(double progress) {
+    if (progress <= COOLDOWN_START) {
+        return progress;
+    }
+    const double span = 1.0 - COOLDOWN_START;
+    const double cooled = std::min((progress - COOLDOWN_START) / span, 1.0);
+    return COOLDOWN_START
+        + span * 0.5 * (cooled + std::sin(std::numbers::pi * cooled) / std::numbers::pi);
+}
+
+// A visit's weight in the running mean: exp(clock / VISIT_HORIZON), so the mean's memory is
+// VISIT_HORIZON of the clock. 1 at the start of the run, about 90 at its end at 0.2.
+static inline double visitWeight(double progress) {
+    return VISIT_HORIZON > 0.0 ? std::exp(trainingClock(progress) / VISIT_HORIZON) : 1.0;
+}
+
 struct Worker {
     Engine engine;
     // Copies of engine carry a pointer to these, so every branch of a hand shares them.
@@ -67,6 +86,8 @@ struct Worker {
     std::vector<TraceNode> tracePath;
     // The cooldown factor on the learning rate for the hand being played.
     double cooldown = 1.0;
+    // The visit weight for the hand being played (visitWeight).
+    double visitWeight = 1.0;
 
     explicit Worker(unsigned t) : gen(15 + t) {
         runouts.gen.seed(1015 + t);
@@ -96,7 +117,7 @@ struct Explorer {
         lastReportTime(std::chrono::steady_clock::now()) {}
 
     // Finds the node for one key, inserting it if new. Visits are not counted here: they
-    // are counted at the traverser's decisions, weighted by its reach.
+    // are counted at the traverser's decisions, one per touch.
     Entry& locateNode(Engine& engine, uint64_t key, const std::array<bool, 5>& options) {
         bool inserted = false;
         uint64_t slotIndex = 0;
@@ -271,16 +292,14 @@ struct Explorer {
             value += policy[j] * ends[j];
         }
 
-        // The visit's weight is the traverser's reach, stochastically rounded to
-        // 1 / VISITS_ONE, and it is the only weight the update uses: the visits, the
-        // running mean's share and the EMA's step all read it.
-        const double mass = VISITS_ONE * reach;
-        uint64_t add = uint64_t(mass);
-        add += worker.unit(worker.gen) < mass - double(add);
-        if (add == 0) {
-            return value;
-        }
-        const double touch = double(add) / VISITS_ONE;
+        // Every visit has weight 1, whatever the traverser's own reach: the values here are
+        // counterfactual, and weighting them by own reach froze the subtrees behind
+        // options the policy had stopped playing. The visit count is weighted by training
+        // time (visitWeight), so the running mean's share is this visit's weight over the
+        // node's total, and it forgets VISIT_HORIZON of the clock back. The EMA's touch stays
+        // 1. reach is kept only for the trace.
+        const uint64_t add = uint64_t(std::llround(VISITS_ONE * worker.visitWeight));
+        const double touch = 1.0;
         const double share = double(add) / double(addVisits(weights, add));
         const bool seeded = entrySeeded(weights);
         const uint64_t packed = weights.variances.load(std::memory_order_relaxed);
@@ -310,7 +329,8 @@ struct Explorer {
         }
 
         // Each option's step is the running mean's share until that is smaller than the
-        // EMA's, which is when the node's visits reach variance / the learning rate. A seeded
+        // EMA's, which is when the node's weighted visits within about VISIT_HORIZON of the
+        // clock reach variance / the learning rate. A seeded
         // option starts on the EMA. The variance is centred on the weight and takes the
         // same step: v <- (1 - a) (v + a d^2), with d the return's gap to the weight
         // before the step, which is weighted Welford while a is the share.
@@ -382,7 +402,9 @@ struct Explorer {
             const uint64_t base = chunk * CHUNK_HANDS;
             uint64_t hands = std::min(CHUNK_HANDS, EPOCHS - base);
             for (uint64_t j = 0; j < hands; j++) {
-                worker.cooldown = cooldown(double(base + j) / double(EPOCHS));
+                const double progress = double(base + j) / double(EPOCHS);
+                worker.cooldown = cooldown(progress);
+                worker.visitWeight = visitWeight(progress);
                 playHand(worker);
                 // Counted per hand, not per chunk, so a report's rate is not quantised to chunks.
                 totalHands.fetch_add(1, std::memory_order_relaxed);

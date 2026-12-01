@@ -207,7 +207,7 @@ digits, but not stored in the key), the exact `spr` and `cpr`, and `actionStateB
   the pot after calling, relative to folding, which is exactly 0, stored to 1/1024 of a
   pot and clamped to [-32, 31.999]. An illegal option is `null`.
 - **`variances`** are the record's variance of each of those returns, in pots
-  squared, decoded from its 16-bit codes and clamped to [1/16, 90000]. The code scale
+  squared, decoded from its 16-bit codes and clamped to [0.025, 90000]. The code scale
   is fixed, so it does not depend on the `VARIANCE_MIN` a run trained with. An illegal
   option is `null`.
 - **`frequencies`** is the softmax of `invTemp × weights` over the legal options,

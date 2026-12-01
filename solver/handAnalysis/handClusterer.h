@@ -886,7 +886,7 @@ struct HandClusterer {
                     overCount++;
                 }
             }
-            if (overCount > 4 || (flushState == 1 && highCard - overCount > 4)) {
+            if (overCount > 4) {
                 flushState = 0;
             } else {
                 suited = holeCards[0] % 4 == holeCards[1] % 4;
@@ -984,11 +984,11 @@ struct HandClusterer {
             if (straightStates[1] == 1) {
                 straightState = 3;
                 straightRank = 4 * straightRanks[1][0] + straightRanks[1][1];
-            } else {
+            } else { 
                 straightState = 2;
                 straightRank = 4 * straightRanks[1][0] + straightRanks[1][1];
             }
-        } else if (straightStates[0] > 1 && straightRanks[0][0] < 3 && straightRanks[0][1] < 3) {
+        } else if (straightStates[0] > 2) {
             straightState = 1;
             straightRank = 4 * straightRanks[0][0] + straightRanks[0][1];
         } else {

@@ -470,7 +470,8 @@ struct Dealer {
         return handScore;  
     }
 
-    std::array<int, 1326> rankHands() {
+    // scores, when given, receives each live hole pair's scoreHand() by hole-pair index.
+    std::array<int, 1326> rankHands(std::array<int, 1326>* scores = nullptr) {
         std::array<int, 1326> referenceRanks;
         for (int i = 0; i < 1326; i++) {
             referenceRanks[i] = -1;
@@ -483,6 +484,9 @@ struct Dealer {
             handScores[handIndex][3] = this->scoreHand();
             handScores[handIndex][0] = (101 - handScores[handIndex][1])
                 * handScores[handIndex][1] / 2 + handScores[handIndex][2] - 1;
+            if (scores) {
+                (*scores)[handScores[handIndex][0]] = handScores[handIndex][3];
+            }
             handIndex++;
             this->holeSet();
         }

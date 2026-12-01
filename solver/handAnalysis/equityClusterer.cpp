@@ -13,15 +13,74 @@ bool ACCUMULATE = false;
 
 // The largest merge cost each street accepts, as a share of the board class's total
 // runout weight. Uncalibrated: tune against the cluster counts clusterDists prints.
-double FLOP_MAX_DISTANCE = 1.0;
-double TURN_MAX_DISTANCE = 1.0;
-double RIVER_MAX_DISTANCE = 1.0;
+double FLOP_MAX_DISTANCE = 3.0;
+double TURN_MAX_DISTANCE = 3.0;
+double RIVER_MAX_DISTANCE = 3.0;
+
 // solver/trainer's hand cluster field is 6 bits, so no board class may keep more clusters.
 const int MAX_CLUSTERS = 64;
 
-// Showdown histograms keyed by boardClass | handClass << 16, where boardClass is the
-// STAGE board class.
-using HandDists = std::unordered_map<uint64_t, std::array<uint32_t, 165>>;
+// The share of its runouts a key must finish as a flush (or straight) for that route to
+// divide it from other hands (see handGroup).
+const double MIN_FINISH_SHARE = 0.025;
+
+// A key's showdown histogram, plus how many of its runouts it finished as a flush or
+// straight flush, or as a straight, that beat the board's own five cards (so the hole
+// cards make it).
+struct HandDist {
+    std::array<uint32_t, 165> counts = {0};
+    uint64_t flushFinish = 0;
+    uint64_t straightFinish = 0;
+};
+
+// Keyed by boardClass | handClass << 16, where boardClass is the STAGE board class.
+using HandDists = std::unordered_map<uint64_t, HandDist>;
+
+// The route a scored hand finished by: 1 a flush or straight flush, 2 a straight, 0 anything
+// else or a hand no better than the board alone. Categories are score / 13^5 (scoreHand).
+int finishRoute(int score, int boardScore) {
+    if (score <= boardScore) {
+        return 0;
+    }
+    int category = score / 371293;
+    if (category == 5 || category == 8) {
+        return 1;
+    }
+    return category == 4 ? 2 : 0;
+}
+
+void addRunout(HandDist& dist, int referenceRank, int route) {
+    dist.counts[referenceRank]++;
+    if (route == 1) {
+        dist.flushFinish++;
+    } else if (route == 2) {
+        dist.straightFinish++;
+    }
+}
+
+// classifyHand's packed fields, in packing order, with their radices. Field 2 is the flush
+// state and field 5 the straight state. Must match the packing at the end of classifyHand.
+constexpr std::array<uint32_t, 14> HAND_CLASS_RADICES = {4, 4, 4, 6, 2, 5, 16, 7, 4, 4, 7, 4, 4, 2};
+
+uint32_t handClassField(uint32_t handClass, int field) {
+    uint32_t key = handClass - 1;
+    for (int f = 13; f > field; f--) {
+        key /= HAND_CLASS_RADICES[f];
+    }
+    return key % HAND_CLASS_RADICES[field];
+}
+
+// Hands only cluster with hands of the same group. Bit 0 needs both a nonzero flush state
+// from classifyHand and a flush finish in at least MIN_FINISH_SHARE of the key's runouts;
+// bit 1 the same for the straight state and straight finishes. The state rules out hands
+// classifyHand sees no flush or straight for; the share rules out routes that rarely or
+// never play (a straight for a made flush, a backdoor next to a flush draw).
+uint8_t handGroup(const HandDist& dist, uint64_t runouts, uint32_t handClass) {
+    const double minimum = MIN_FINISH_SHARE * double(runouts);
+    const bool flush = handClassField(handClass, 2) > 0 && double(dist.flushFinish) >= minimum;
+    const bool straight = handClassField(handClass, 5) > 0 && double(dist.straightFinish) >= minimum;
+    return uint8_t(flush | straight << 1);
+}
 
 void computeCdf(const std::array<float, 165>& point, std::array<double, 165>& cdf) {
     double sum = 0;
@@ -31,18 +90,45 @@ void computeCdf(const std::array<float, 165>& point, std::array<double, 165>& cd
     }
 }
 
-// A bucket's weight in cdfDistance and distStrength: its distance from the bottom,
-// 164.5 - p, so with the cdf's own sum the cost is quadratic in a bucket's height.
+// A bucket's weight in the bucket positions (see w2Distance) and distStrength: the square of its distance from the
+// bottom, (164.5 - p)^2, so with the cdf's own sum the cost is cubic in a bucket's height.
+// Divided by 164.5 so the top bucket keeps the weight it had when the cost was quadratic
+// (164.5), which keeps the *_MAX_DISTANCE thresholds on the same scale at the strong end.
 double bucketWeight(int p) {
-    return 164.5 - p;
+    const double height = 164.5 - p;
+    return height * height / 164.5;
 }
 
-double cdfDistance(const std::array<double, 165>& a, const std::array<double, 165>& b) {
-    double distance = 0;
-    for (int p = 0; p < 165; p++) {
-        distance += bucketWeight(p) * std::abs(a[p] - b[p]);
+// Bucket b's position on the strength line: the bucket weights above it, so the gap from
+// bucket p to p + 1 is bucketWeight(p). W1 on these positions is Σ_p w(p) · |cdfA[p] − cdfB[p]|.
+const std::array<double, 165> BUCKET_POSITIONS = [] {
+    std::array<double, 165> positions;
+    double position = 0;
+    for (int b = 0; b < 165; b++) {
+        positions[b] = position;
+        position += bucketWeight(b);
     }
-    return distance;
+    return positions;
+}();
+
+// Wasserstein-2 between two cumulative distributions over BUCKET_POSITIONS: the root of
+// ∫₀¹ (Qa(u) − Qb(u))² du, where Q is the inverse CDF. Each unit of mass costs the square of
+// how far it moves, so a small share moved far costs more than all of it moved a little.
+// Walks both CDFs together, one quantile slice at a time.
+double w2Distance(const std::array<double, 165>& a, const std::array<double, 165>& b) {
+    double u = 0;
+    double cost = 0;
+    int i = 0;
+    int j = 0;
+    while (u < 1.0) {
+        while (i < 164 && a[i] <= u) i++;
+        while (j < 164 && b[j] <= u) j++;
+        const double next = std::min({i == 164 ? 1.0 : a[i], j == 164 ? 1.0 : b[j], 1.0});
+        const double gap = BUCKET_POSITIONS[i] - BUCKET_POSITIONS[j];
+        cost += (next - u) * gap * gap;
+        u = next;
+    }
+    return std::sqrt(cost);
 }
 
 // The weighted cdf sum over its largest value (every hand in bucket 0), so 0..1.
@@ -60,10 +146,10 @@ float distStrength(const std::array<float, 165>& point) {
 
 // Merges the cheapest pair until the next merge would cost more than maxDistance times the
 // division's total weight, or, while more than MAX_CLUSTERS are left, whatever it costs.
-// Returns the number of clusters left.
+// Clusters of different groups (see handGroup) never merge. Returns the number of clusters left.
 int mergeDivision(std::vector<std::vector<uint64_t>>& clusterHands, std::vector<uint64_t>& clusterSizes,
-        std::vector<std::array<float, 165>>& clusterPoints, std::vector<char>& alive,
-        int begin, int end, double maxDistance) {
+        std::vector<std::array<float, 165>>& clusterPoints, const std::vector<uint8_t>& groups,
+        std::vector<char>& alive, int begin, int end, double maxDistance) {
     int n = end - begin;
     std::vector<std::array<double, 165>> cdfs(n);
     std::vector<int> nn(n);
@@ -78,15 +164,18 @@ int mergeDivision(std::vector<std::vector<uint64_t>>& clusterHands, std::vector<
     // The linkage grows in proportion to the cluster sizes, and a flop class counts every
     // runout below it, so the threshold is scaled by the division's weight to fit every street.
     double maxLinkage = maxDistance * totalSize;
-    // Ward's merge cost: the cdf distance scaled by na * nb / (na + nb), so merging two
-    // large clusters costs more than folding a small one into a large one, and by
-    // sqrt(sa^2 + sb^2) over distStrength, so any merge involving a strong cluster costs more.
+    // Ward's merge cost: the W2 distance scaled by na * nb / (na + nb), so merging two
+    // large clusters costs more than folding a small one into a large one. Infinite across
+    // groups, so those pairs are never anyone's nearest neighbour.
     auto linkage = [&](int i, int j) {
+        if (groups[begin + i] != groups[begin + j]) {
+            return std::numeric_limits<double>::infinity();
+        }
         double na = clusterSizes[begin + i];
         double nb = clusterSizes[begin + j];
         double sa = strengths[i];
         double sb = strengths[j];
-        return na * nb / (na + nb) * (sa * sa + sb * sb) * cdfDistance(cdfs[i], cdfs[j]);
+        return na * nb / (na + nb) * std::sqrt(sa * sa + sb * sb) * w2Distance(cdfs[i], cdfs[j]);
     };
     auto rescan = [&](int i) {
         nn[i] = -1;
@@ -112,6 +201,10 @@ int mergeDivision(std::vector<std::vector<uint64_t>>& clusterHands, std::vector<
                 minDistance = nnDist[i];
                 a = i;
             }
+        }
+        // No pair within one group is left: one cluster per group remains.
+        if (a == -1) {
+            break;
         }
         // Every other merge costs at least as much, so none would pass the threshold either.
         if (live <= MAX_CLUSTERS && minDistance > maxLinkage) {
@@ -151,35 +244,57 @@ int mergeDivision(std::vector<std::vector<uint64_t>>& clusterHands, std::vector<
 void mergeDists(HandDists& into, HandDists& from) {
     into.merge(from);
     for (auto& [key, dist] : from) {
-        std::array<uint32_t, 165>& target = into[key];
+        HandDist& target = into[key];
         for (int p = 0; p < 165; p++) {
-            target[p] += dist[p];
+            target.counts[p] += dist.counts[p];
         }
+        target.flushFinish += dist.flushFinish;
+        target.straightFinish += dist.straightFinish;
     }
     from.clear();
 }
 
-// Writes a uint64 record count, then each key followed by its 165 counts.
+// Writes a uint64 record count, then each key followed by its 165 counts and its uint64
+// flush and straight finish counts.
 void writeDists(std::ofstream& file, const HandDists& handDists) {
     uint64_t size = handDists.size();
     file.write(reinterpret_cast<const char*>(&size), sizeof(size));
     for (const auto& [key, dist] : handDists) {
         file.write(reinterpret_cast<const char*>(&key), sizeof(key));
-        file.write(reinterpret_cast<const char*>(dist.data()), sizeof(dist));
+        file.write(reinterpret_cast<const char*>(dist.counts.data()), sizeof(dist.counts));
+        file.write(reinterpret_cast<const char*>(&dist.flushFinish), sizeof(dist.flushFinish));
+        file.write(reinterpret_cast<const char*>(&dist.straightFinish), sizeof(dist.straightFinish));
     }
 }
 
-// Reads the next block writeDists wrote. Returns false if the file ends early.
+// Reads the next block writeDists wrote. Returns false if the file ends early, or if a
+// record finishes more runouts than it has, which is what a file in the old format
+// (histograms only) reads as.
 bool readDists(std::ifstream& file, HandDists& handDists) {
     uint64_t size = 0;
     file.read(reinterpret_cast<char*>(&size), sizeof(size));
     handDists.reserve(size);
+    uint64_t invalid = 0;
     for (uint64_t i = 0; i < size && file; i++) {
         uint64_t key;
-        std::array<uint32_t, 165> dist;
+        HandDist dist;
         file.read(reinterpret_cast<char*>(&key), sizeof(key));
-        file.read(reinterpret_cast<char*>(dist.data()), sizeof(dist));
+        file.read(reinterpret_cast<char*>(dist.counts.data()), sizeof(dist.counts));
+        file.read(reinterpret_cast<char*>(&dist.flushFinish), sizeof(dist.flushFinish));
+        file.read(reinterpret_cast<char*>(&dist.straightFinish), sizeof(dist.straightFinish));
+        uint64_t runouts = 0;
+        for (int p = 0; p < 165; p++) {
+            runouts += dist.counts[p];
+        }
+        if (dist.flushFinish > runouts || dist.straightFinish > runouts) {
+            invalid++;
+        }
         handDists.emplace(key, dist);
+    }
+    if (invalid > 0) {
+        std::cout << invalid << " records finish more runouts than they hold: the file is in the old"
+            << " format or corrupt; run once with ACCUMULATE = true\n";
+        return false;
     }
     return bool(file);
 }
@@ -188,7 +303,7 @@ bool readDists(std::ifstream& file, HandDists& handDists) {
 // handMetas already holds is left alone and counted, since it means two streets share a
 // board class id. Returns that count.
 uint64_t clusterDists(HandDists& handDists, std::unordered_map<uint64_t, uint8_t>& handMetas, double maxDistance) {
-    std::vector<std::pair<uint64_t, const std::array<uint32_t, 165>*>> entries;
+    std::vector<std::pair<uint64_t, const HandDist*>> entries;
     entries.reserve(handDists.size());
     for (auto& q : handDists) {
         entries.push_back({q.first, &q.second});
@@ -229,20 +344,22 @@ uint64_t clusterDists(HandDists& handDists, std::unordered_map<uint64_t, uint8_t
             std::vector<std::vector<uint64_t>> clusterHands(n);
             std::vector<uint64_t> clusterSizes(n);
             std::vector<std::array<float, 165>> clusterPoints(n);
+            std::vector<uint8_t> groups(n);
             for (int i = 0; i < n; i++) {
                 const auto& [key, dist] = entries[begin + i];
                 clusterHands[i] = {key};
                 uint64_t sum = 0;
                 for (int p = 0; p < 165; p++) {
-                    sum += (*dist)[p];
+                    sum += dist->counts[p];
                 }
                 for (int p = 0; p < 165; p++) {
-                    clusterPoints[i][p] = float(double((*dist)[p]) / double(sum));
+                    clusterPoints[i][p] = float(double(dist->counts[p]) / double(sum));
                 }
                 clusterSizes[i] = sum;
+                groups[i] = handGroup(*dist, sum, uint32_t(key >> 16));
             }
             std::vector<char> alive(n, 1);
-            int live = mergeDivision(clusterHands, clusterSizes, clusterPoints, alive, 0, n, maxDistance);
+            int live = mergeDivision(clusterHands, clusterSizes, clusterPoints, groups, alive, 0, n, maxDistance);
             std::lock_guard<std::mutex> lock(metaMutex);
             minLive = std::min(minLive, live);
             maxLive = std::max(maxLive, live);
@@ -361,15 +478,19 @@ void accumulateDists(HandDists& flopHandDists, HandDists& turnHandDists, HandDis
                                 riverHandClasses[i * (101 - i) / 2 + j - 1] = handClass;
                             }
                         }
-                        std::array<int, 1326> referenceRanks = dealer.rankHands();
+                        // Before any hole cards are dealt, the counters hold the board alone.
+                        const int boardScore = dealer.scoreHand();
+                        std::array<int, 1326> scores;
+                        std::array<int, 1326> referenceRanks = dealer.rankHands(&scores);
                         for (int i = 0; i < 1326; i++) {
                             int referenceRank = referenceRanks[i];
                             if (referenceRanks[i] == -1) {
                                 continue;
                             }
-                            localFlopDists[flopClass | uint64_t(flopHandClasses[i]) << 16][referenceRank]++;
-                            localTurnDists[turnClass | uint64_t(turnHandClasses[i]) << 16][referenceRank]++;
-                            localRiverDists[riverClass | uint64_t(riverHandClasses[i]) << 16][referenceRank]++;
+                            const int route = finishRoute(scores[i], boardScore);
+                            addRunout(localFlopDists[flopClass | uint64_t(flopHandClasses[i]) << 16], referenceRank, route);
+                            addRunout(localTurnDists[turnClass | uint64_t(turnHandClasses[i]) << 16], referenceRank, route);
+                            addRunout(localRiverDists[riverClass | uint64_t(riverHandClasses[i]) << 16], referenceRank, route);
                         }
                         dealer.riverSet();
                     }
