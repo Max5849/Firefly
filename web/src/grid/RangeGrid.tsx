@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SpotCombo, StrategyResponse } from '../api/types';
 import { BLACK_HEX, OPTION_HEX, SLATE_HEX, VOID_HEX } from '../hand/seats';
+
+const DIM_RGBA = 'rgba(0, 0, 0, 0.7)';
 import { boardSuitCounts } from './comboIndex';
 import { CELLS } from './layout';
 import { orderCell } from './order';
@@ -51,12 +53,17 @@ function makeEliminated(combos: SpotCombo[] | null) {
  */
 export function RangeGrid({
   response,
-  onHover,
+  untrained,
+  locked,
+  onLock,
 }: {
   response: StrategyResponse | null;
-  /** The combination under the cursor, or null when it leaves the grid. */
-  onHover: (combo: number | null) => void;
+  untrained: boolean;
+  /** The combination whose hand meta stays highlighted until unlocked. */
+  locked: number | null;
+  onLock: (combo: number | null) => void;
 }) {
+  const [hovered, setHovered] = useState<number | null>(null);
   const [ref, side] = useSquareSide();
   const canvas = useRef<HTMLCanvasElement>(null);
   // What was actually drawn in each cell, left to right. Hit-testing reads this
@@ -68,6 +75,9 @@ export function RangeGrid({
   const [metrics, setMetrics] = useState({ pixels: 0, dpr: 1 });
 
   const combos = response?.spot?.combos ?? null;
+  // The hand meta on show: every combination sharing the focused one's key.
+  const focus = locked ?? hovered;
+  const metaKey = focus !== null && combos ? (combos[focus]?.key ?? null) : null;
 
   useEffect(() => {
     const element = canvas.current;
@@ -128,7 +138,7 @@ export function RangeGrid({
         context.fillStyle = SLATE_HEX;
         context.fillRect(x, y, width, height);
 
-        const order = combos ? orderCell(cell.strips, board, eliminated) : cell.strips;
+        const order = combos ? orderCell(cell.strips, board) : cell.strips;
         drawn.current[row * 13 + column] = order;
         const columns = order.length;
 
@@ -163,10 +173,16 @@ export function RangeGrid({
             context.fillStyle = OPTION_HEX[option];
             context.fillRect(x0, y + height - to, x1 - x0, to - from);
           }
+
+          // Outside the highlighted meta, the column is dimmed rather than recoloured.
+          if (metaKey !== null && row.key !== metaKey) {
+            context.fillStyle = DIM_RGBA;
+            context.fillRect(x0, y, x1 - x0, height);
+          }
         }
       }
     }
-  }, [side, response, combos]);
+  }, [side, response, combos, metaKey]);
 
   /**
    * Labels are DOM, not canvas.
@@ -235,21 +251,29 @@ export function RangeGrid({
   const size = metrics.pixels > 0 ? metrics.pixels / metrics.dpr : 0;
 
   return (
-    <div ref={ref} className="flex min-h-0 min-w-0 flex-1 items-center justify-center p-5">
+    <div ref={ref} className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center p-5">
+      {untrained ? (
+        <span className="label absolute">untrained</span>
+      ) : null}
       <div
         className="relative"
-        style={{ width: size, height: size }}
+        style={{ width: size, height: size, visibility: untrained ? 'hidden' : 'visible' }}
         onMouseMove={(event) =>
-          onHover(comboAt(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect()))
+          setHovered(comboAt(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect()))
         }
-        onMouseLeave={() => onHover(null)}
+        onMouseLeave={() => setHovered(null)}
+        onClick={(event) => {
+          const combo = comboAt(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect());
+          if (combo === null || !combos?.[combo]?.found) return;
+          onLock(combo === locked ? null : combo);
+        }}
       >
         <canvas ref={canvas} className="block" role="img" aria-label="range grid" />
         <div className="pointer-events-none absolute inset-0 select-none">
           {labels.map((entry) => (
             <span
               key={entry.label}
-              className="absolute text-[12px] leading-none"
+              className="absolute text-[11px] leading-none"
               style={{
                 left: entry.left + 3,
                 top: entry.top + 3,

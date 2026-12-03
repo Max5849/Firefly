@@ -53,18 +53,13 @@ function dominantSuit(combo: number, board: number[]): Dominant {
 /**
  * Left to right: the most suited first, and within an equal count the one whose
  * card in that suit is highest. On a two-spade flop that puts A♠5x ahead of Ax5♠,
- * both of which hold three spades. Eliminated combinations fall to the right, so
- * the live columns stay packed against the left edge of the cell.
+ * both of which hold three spades. Eliminated combinations keep their place in
+ * that order: on Kd3d2c, Ad3d is the leftmost A3s column and the one blacked out.
  */
-export function orderCell(
-  combos: number[],
-  board: number[],
-  eliminated: (combo: number) => boolean,
-): number[] {
+export function orderCell(combos: number[], board: number[]): number[] {
   return combos
-    .map((combo) => ({ combo, dead: eliminated(combo), rank: dominantSuit(combo, board) }))
+    .map((combo) => ({ combo, rank: dominantSuit(combo, board) }))
     .sort((a, b) => {
-      if (a.dead !== b.dead) return a.dead ? 1 : -1;
       if (a.rank.total !== b.rank.total) return b.rank.total - a.rank.total;
       if (a.rank.bestRank !== b.rank.bestRank) return a.rank.bestRank - b.rank.bestRank;
       if (a.rank.suit !== b.rank.suit) return b.rank.suit - a.rank.suit;

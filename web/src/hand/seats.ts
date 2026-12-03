@@ -10,8 +10,8 @@ export const OPTION_COLORS = [
 ];
 
 /** The same five, resolved - the canvas cannot read custom properties. */
-export const OPTION_HEX = ['#3b82f6', '#22c55e', '#ff6fb5', '#f43f3f', '#b558f6'];
+export const OPTION_HEX = ['rgb(0, 150, 200)', 'rgb(0, 200, 50)', 'rgb(200, 50, 200)', 'rgb(200, 0, 50)', 'rgb(150, 0, 200)'];
 /** Every eliminated combination, whatever eliminated it. */
 export const BLACK_HEX = '#000000';
-export const SLATE_HEX = '#14161a';
-export const VOID_HEX = '#0a0b0d';
+export const SLATE_HEX = '#111111';
+export const VOID_HEX = '#000000';

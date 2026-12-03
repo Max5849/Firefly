@@ -1,18 +1,19 @@
 # TashtegoGTO — the strategy browser
 
-A keyboard-driven front end for `POST /strategy`. Type a line, watch all 1326
-combinations respond. Every action, board card and reset is a keystroke; the only
-controls are the config bar in the header, which picks the strategy file.
+A keyboard-driven front end for `POST /strategy`, styled like a terminal. Type a
+line and watch all 1326 combinations respond.
 
-The page has three columns:
+The page has a header and three columns:
 
-- **left — the table.** Street, pot, board, every seat's stack and bet and whether
-  it has folded or is all in, the hand so far, and the acting seat's options with
-  their sizes. All of it comes from the server's `game` section.
-- **centre — the grid.** Every combination's action mix, filled to its reach.
-- **right — the spot and the key.** The range's records, size, action mix and EV;
-  the hovered combination's reach, frequency and EV per option, cluster size and key;
-  and the acting seat's state key, bit by bit, with each field decoded.
+- **header**: the pot (as if the acting seat calls), the five board boxes, and the
+  setup: players, chips, ante and straddle, each picked from boxes. The chosen value
+  has a bright rim.
+- **left: the ledger.** Every action so far, each with the share of the seat's range
+  that took it at that node (not cumulative), its EV over that share, and the stack
+  after it. Under the newest line come the acting seat's options, marked `>`
+  because they are keyboard-only.
+- **centre: the grid.** Every combination's action mix, filled to its reach.
+- **right**: blank for now.
 
 ```
 npm install
@@ -41,40 +42,40 @@ lives in `../server/deploy/nginx.conf`, off until you name an origin in the
 | `f` `c` `s` `b` `a` | fold, call, small, big, all in | — |
 | `2`–`9` `t` `j` `q` `k` `a` | — | rank |
 | `s` `h` `d` `c` | — | suit, completing the card |
-| `Backspace` | undo the last action | undo a card, then the held action |
-| `[` `]` | lower / raise the inverse temperature | same |
+| `Backspace` | step back one spot (nothing is deleted) | drop the rank, then a card, then cancel |
 | `n` | new hand | — |
+| `Esc` | release the grid's locked meta | same |
 
-Only legal options are offered; the keycaps at the foot of the left column are the
-legality display, so a key that is not shown does nothing. `a` and `c` mean
-different things in the two modes, which never overlap.
+## Moving through a hand
+
+Click any past line to return to that spot. The lines after it stay on screen,
+dimmed, until they are overwritten. If you play the action that was stored next, you
+just step forward. If you play a different one, everything after the spot is dropped.
+
+When an action closes a street, it shows at once as an ordinary line, followed by
+the street's rule and the rank/suit prompt. While you type a card, its board box
+shows the rank as `K_` until the suit is in. The grid stays on the node until the
+street's last card is entered.
+
+Click a `flop`, `turn` or `river` rule to re-deal that street. Once its cards are in,
+every later spot is asked for again on the new cards, and the cards of later streets
+are kept. If a later card now collides with a new one, the replay stops there and
+asks for that street again.
 
 ## Choosing a strategy
 
-The header picks players (3–7), starting chips (a multiple of 10 up to 990, blinds
-1/2), the dead ante (0–9), the metas and memory stages (A is the full detail; click
-to step A → B → C) and, through the `trained` menu, the tag. Those name the strategy
-file, `strategy_<spec>.bin` with spec `100000·players + 100·chips + 100·ante +
-10·metas + memory` then the tag (for example `740210A`); the spec beside them turns
-red when nothing has been trained for it, and a banner lists what has. The `trained`
-menu jumps straight to any file the server has. Changing the config starts a new
-hand.
-
-Hands are played to the river, as the trainer plays them. A seat that has
-called twice on a street folds to a further bet by itself: the ledger shows it as
-`fold · auto`, and it is not a point to jump back to.
+The header picks players (7, 5, 3), chips (400, 200, 100, 50, 25), ante (0, 1, 2, 4)
+and straddle. The page uses any file the server lists at those players, chips and
+ante, whatever its tag. It prefers the lowest memory stage, then the lowest metas
+stage. When there is none, the centre says `untrained`. That is always the case with
+straddle on (nothing trains a straddle yet) and with 25 chips (the server takes
+multiples of 10). Changing the setup starts a new hand.
 
 ## Temperature
 
-`temp` in the header sets the inverse temperature **per pot**, ln(2^k) for k one of 5,
-10, 20, 40 and 80, picked by button; `[` and `]` step through them. Every policy is a
-softmax over each option's return as a share of the pot, so at ln(2^k) an option worth
-one pot more is played 2^k times as often. The default is k = 20, training's
-`INV_TEMP`.
-
-It changes the whole page at once: the policy each earlier decision narrowed its range
-with, and the policy shown now. Changing it re-asks for the current node, and undo or
-a ledger jump re-asks for any node fetched at another temperature.
+Fixed at an inverse temperature of ln(2^40) per pot. Every policy is a softmax over
+each option's return as a share of the pot, so an option worth one pot more is
+played 2^40 times as often.
 
 ## Reading the grid
 
@@ -83,7 +84,7 @@ suited, 12 offsuit. **A column's height is the combination's reach**: how much o
 it is still in the acting seat's range, the product of that seat's own policy along
 the line. Heights are scaled so the most-reached combination fills its column:
 every column keeps its proportion to every other, but a thin river range is as
-tall as a preflop one. The readout on the right shows the true, unscaled reach. An
+tall as a preflop one. An
 empty column is a hand the line has ruled out. Inside that height the column fills
 from the bottom in action order:
 
@@ -98,12 +99,16 @@ suit is higher. On a two-spade flop every A♠5x therefore sits left of every Ax
 both hold three spades, and the ace outranks the five. The order changes with the
 board, which is the point: it is the board that decides what "suited" is worth.
 
-**Eliminated combinations are black and shift to the right**, so the live columns stay
-together on the left. Two separate things eliminate a column, and the grid does
-not distinguish them:
+**Eliminated combinations are black and keep their place in that order**: on
+K♦3♦2♣, A♦3♦ is the leftmost A3s column and the one blacked out. Two separate
+things eliminate a column, and the grid does not distinguish them:
 
 - the combination uses a board card;
 - the strategy has no record of that node.
+
+Hovering a combination highlights its hand meta: every combination with the same
+key stays bright and the rest dim. A click locks that highlight so the cursor can
+move. Click it again, or press `Esc`, to release it.
 
 Strategy files carry no visit counts, so there is no thin-cluster cut. EVs are in
 chips relative to folding.
@@ -126,12 +131,13 @@ street in the network log is normal.
 src/
   api/     client.ts   the fetch layer; errors classified by their code
            types.ts    the response contract: game, key, spot
-  hand/    useHand.ts  the state machine: config, frames, board entry, undo
+  hand/    useHand.ts  the state machine: frames, cursor, ending, board entry, replay
+           model.ts    the setup choices, strategy resolution, the fixed temperature
+           stats.ts    range share and EV of an option at a node
            keys.ts     the keymap
   grid/    layout.ts   169 cells -> 1326 strips, asserted complete at load
-           metas.ts    the thin-cluster cut
+           order.ts    flush-closeness column order
            RangeGrid.tsx
-  ui/      ConfigBar.tsx    players, chips, metas, memory
-           ActionColumn.tsx table, seats, ledger, keycaps
-           SpotColumn.tsx   spot summary, hover readout, key panel
+  ui/      Header.tsx  pot, board, setup boxes
+           Ledger.tsx  the hand, option rows, board entry
 ```
